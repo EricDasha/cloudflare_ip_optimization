@@ -310,6 +310,43 @@ cron `*/5`）：经 39282 打 5 次非 CF 目标，算 p50/max/失败数；连�
 **回滚点**：`local/cloudflare-tools:rollback-20261122-002743`；
 备份 `_backup/pre-fixedfile-20261122-002743/`（compose、`.env`、`proxy-active.json`、三个旧二进制、旧 VLESS 模板）。
 
+### v6：解冻换池 + 轮转分散（`0926fca`、`25e340f`、`0601d18`，2026-11-22 20:35–21:10 CST）
+
+**动机**：v5 之后池子能换血了，但用户仍在 20:00–21:00 反复报「卡」。逐层量下来是三个独立问题。
+
+**问题一：换池仍被三道闸锁死。** `web/funnel.go:994` 旧池只要任一成员 TCP 可达就整轮作废；
+`allowPoolSwitch` 的健康闸（`web/pool.go:910`）只要 `activePoolHealthy` 为真就拒绝顶池，
+而它只看 WS 成功、不看吞吐；保留旧池时 `a.activePool.Results = results` 整份覆盖，旧成员成绩被抹掉。
+改法：存活豁免改成三条件同时成立（规模够 + 本轮零通过 + 零实测不达标）；
+新增 `activePoolBelowReference`（只认实测证据：测速失败、吞吐低于及格线、数据面延迟超天花板），
+健康闸遇到它就waive；保留旧池时用 `mergePoolResults` 合并成绩。测速失败用
+`speedProbeFailed` 与实测不及格同罪，「从未测速」仍不判慢。
+
+**问题二：换池后旧连接不会自己走。** cfnat 只能改「下一条连接选谁」，Throne 的长连接
+一直钉在旧成员上——这就是「重连才快」的根。新增 `liveConnections` 登记每条连接的落地上游，
+`SetIPAddresses` 算出离池成员后 `closeConnectionsToTargets` 把钉在上面的连接掐掉
+（只关客户端侧，`pipeConnections` 会连带上游）。新池为空时不动作——解析失败不等于成员被换掉。
+
+**问题三：粘性把一台设备全押在一个成员上。** 2026-11-22 21:06 实测：`172.64.229.18` 直连
+3.7 MB/s、`104.25.246.114` 只有 0.5 MB/s，同一 IP 在二十分钟内能从 3.4 MB/s 掉到 39 KB/s。
+`-sticky` 默认改 false（`web/process.go` `envBool("CFNAT_STICKY", false)`，`.env` 与 compose
+同步）。改后 PC 的四条并发连接分别落到四个不同成员，实测 0.35~3.8 MB/s 铺开，中位从 0.5 抬到约 1.0。
+**这条改动经用户 2026-11-22 明确批准，CLAUDE.md 里「不改 -sticky 语义」的约束自此作废。**
+
+**顺带抬高的准入线**：`PROXY_VLESS_MIN_DOWNLOAD_MBPS` 与 `PROXY_DISABLED_BENCH_MIN_MBPS`
+从 3 抬到 **15**（改在 NAS 的 docker-compose.yml，不在代码默认值里）。理由：3 Mbps ≈ 375 KB/s，
+350 KB/s 的成员算「及格」照样进池，正是用户体感里的「卡」。两个变量必须同口径。
+
+**cfnat 结构性开销**：同一成员直连 1.59 MB/s、经 cfnat 1234 只有 1.04 MB/s（约 35%）。
+「经 cfnat 比直连慢」不是某个成员坏了，别再往成员身上找。
+
+**守卫改为只观察**：`scripts/nas/cfnat-quality-guard.py` 新增 `ACTIONS_ENABLED`
+（`QUALITY_GUARD_ACTIONS=1` 才动手）。它的 kick/optimize 走手动入口，会绕过换池冷却与健康闸，
+和调度器、在位验活互相拆台。处置权归 Go。
+
+**回滚点**：`local/cloudflare-tools:rollback-20261122-203143`；备份
+`_backup/pre-unfreeze-20261122-203143/`、`_backup/pre-minmbps-15-*.yml`。
+
 ---
 
 ## 5. 部署与回滚
