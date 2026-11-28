@@ -932,8 +932,12 @@ func (a *app) autoApplyProxyPool(parent context.Context, manual bool) (applied b
 		log.Printf("proxy auto apply canceled before WS stage: %v", runCtx.Err())
 		return false
 	}
-	a.setScanActivityPhase(kind, "WS 精筛", 0, len(shortlist))
-	results := scanProxyWebSockets(runCtx, shortlist, cfg)
+	// WS 精筛是唯一会打自家 Worker 的批量阶段，每次握手都吃 Workers 配额。
+	// shortlist 已按 TLS RTT 升序（且 CF 官方段优先），截断只砍尾部的慢候选。
+	wsCandidates, wsDropped := capCandidates(shortlist, wsMaxCandidates())
+	a.setScanActivityPhase(kind, "WS 精筛", 0, len(wsCandidates))
+	logWSCap("proxy auto apply", "PROXY_WS_MAX_CANDIDATES", len(wsCandidates), wsDropped)
+	results := scanProxyWebSockets(runCtx, wsCandidates, cfg)
 	applyCandidateSourcePriority(results, snapshot.SourceByIP)
 	// WS 失败候选补一次 trace 诊断：只补 colo/备注，不改变 Stage 与 Error，
 	// 也不参与准入。TLS 都没通的候选与「TLS 通了但 WS 路径不对」的候选

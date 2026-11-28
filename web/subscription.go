@@ -352,13 +352,44 @@ func (a *app) probeSubscriptions(parent context.Context) (int, error) {
 	prescreenCfg := cfg
 	prescreenCfg.Concurrency = 4
 	prescreenCfg.MaxLatency = 2000
+
+	// 免费预筛：只做 TLS 握测算 RTT，不发 HTTP 请求，因此不消耗 Workers 配额。
+	// 几百个候选先按链路质量排序、剔掉连不上的，WS 阶段再只敲靠前的那几个——
+	// WS 握手每敲一次都是自家 Worker 的一次请求（2026-11-24 配额核查的结论）。
+	tlsConcurrency := envInt("PROXY_SUBSCRIPTION_PRESCREEN_CONCURRENCY", 40)
+	if tlsConcurrency < 4 || tlsConcurrency > 100 {
+		tlsConcurrency = 40
+	}
+	tlsResults := scanProxyIPs(parent, candidates, proxyScanConfig{
+		Host:        cfg.Host,
+		Port:        cfg.Port,
+		Concurrency: tlsConcurrency,
+		MaxLatency:  2000,
+		TLS:         true,
+	})
+
+	alive := make([]string, 0, len(tlsResults))
+	deadResults := make([]proxyScanResult, 0, len(tlsResults))
+	for _, result := range tlsResults {
+		if result.Error == "" {
+			alive = append(alive, result.IP)
+			continue
+		}
+		deadResults = append(deadResults, result)
+	}
+	wsTargets := windowCandidates(alive, subscriptionWSMaxCandidates())
+	logWSCap("subscription probe", "PROXY_SUBSCRIPTION_WS_MAX", len(wsTargets), len(alive)-len(wsTargets))
+
 	wsTimeout := envInt("PROXY_SUBSCRIPTION_VERIFY_TIMEOUT", 240)
 	if wsTimeout < 60 || wsTimeout > 1800 {
 		wsTimeout = 240
 	}
 	wsCtx, wsCancel := context.WithTimeout(parent, time.Duration(wsTimeout)*time.Second)
-	wsResults := scanProxyWebSockets(wsCtx, candidates, prescreenCfg)
+	wsResults := scanProxyWebSockets(wsCtx, wsTargets, prescreenCfg)
 	wsCancel()
+	// 预筛判死的候选并回结果集：它们同样要写进本子，否则每轮都会重新排队、
+	// 反复占掉本轮的轮次。
+	wsResults = append(wsResults, deadResults...)
 
 	wsPass := make([]string, 0, len(wsResults))
 	survivor := make(map[string]proxyScanResult, len(wsResults))
