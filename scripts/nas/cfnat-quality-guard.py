@@ -349,9 +349,21 @@ def main():
     bw_bad = bool(bw_culprits)
 
     if not bad and not bw_bad:
-        if state.get("streak") or state.get("bwStreak"):
-            log("recovered: p50=%dms max=%dms fails=%d %s" % (p50, worst, fails, bw_note))
-            notify("cfnat 质量恢复：p50=%dms max=%dms 失败=%d %s" % (p50, worst, fails, bw_note))
+        # 只对「真的报过故障」的恢复发消息。
+        #
+        # 早先的判据是 state["streak"] 非零就发，而 streak 只要有过一次慢样本
+        # 就会置 1，下一轮正常立刻触发「质量恢复」——实际效果是每十几分钟一条
+        # 毫无信息量的恢复播报。更糟的是定时任务里 QUALITY_GUARD_ACTIONS=0，
+        # 故障通知根本发不出去，只有恢复通知单方面刷屏。
+        # 现在用 notifiedBad 记录「上一次真发出去的故障通知」的时间戳：
+        # 没报过故障，就没有恢复可报。
+        was_bad = state.get("notifiedBad")
+        if was_bad:
+            mins = int((now - float(was_bad)) // 60) if float(was_bad) > 0 else 0
+            log("recovered after %dmin: p50=%dms max=%dms fails=%d %s" % (mins, p50, worst, fails, bw_note))
+            notify("cfnat 质量恢复：p50=%dms max=%dms 失败=%d（故障持续约 %d 分钟）%s"
+                   % (p50, worst, fails, mins, bw_note))
+            state["notifiedBad"] = 0
         state["streak"] = 0
         state["bwStreak"] = 0
         state["lastOk"] = now
@@ -389,6 +401,7 @@ def main():
             kicked[target] = now
             log("kick %s (测速 %.1f Mbps) -> %s %s" % (target, mbps, code, body[:120]))
             if code == 200:
+                state["notifiedBad"] = now
                 notify("cfnat 带宽不足（%s），已踢掉被钉住的成员 %s" % (bw_note, target))
                 save_state(state)
                 return 0
@@ -398,6 +411,7 @@ def main():
             code, body = http_post("/api/cfnat/optimize", {})
             state["lastOptimize"] = now
             log("optimize (bandwidth) -> %s %s" % (code, body[:120]))
+            state["notifiedBad"] = now
             notify("cfnat 带宽连续 %d 轮不足（%s），已触发重排" % (streak, bw_note))
             save_state(state)
             return 0
@@ -447,6 +461,7 @@ def main():
         code, body = http_post("/api/cfnat/optimize", {})
         state["lastOptimize"] = now
         log("optimize -> %s %s" % (code, body[:120]))
+        state["notifiedBad"] = now
         notify("cfnat 连续 %d 轮变慢（p50=%dms max=%dms 失败=%d），已触发重排" % (streak, p50, worst, fails))
         save_state(state)
         return 0
