@@ -376,11 +376,13 @@ def evaluate(store, now=None):
                         "查候选源与初筛" % (ca, ct)))
 
     # 1b) 官方段握得上手但终审全灭：可能是 L7 / SNI 层干扰，与整段封锁不同。
+    dead_hit = False
     recent = _recent_samples(store, OFFICIAL_DEAD_STREAK)
     if (ca is not None and ca >= CANARY_ALIVE_MIN and
             len(recent) >= OFFICIAL_DEAD_STREAK and
             all(s.get("official_tested", 0) >= OFFICIAL_MIN_TESTED and
                 s.get("official_pass", 0) == 0 for s in recent)):
+        dead_hit = True
         out.append(("WARN", "官方段可握手但终审全灭",
                     "canary %d/%d 能完成 TLS 握手，但连续 %d 次终审官方段 0 通过"
                     "（每次至少测 %d 个）——疑似 L7 干扰" %
@@ -408,6 +410,15 @@ def evaluate(store, now=None):
                         (r * 100, today_agg["pass"], today_agg["finalists"],
                          len(base), base_med * 100,
                          ("，稳健 z=%.1f" % z) if z is not None else "")))
+        elif dead_hit:
+            # 同一份报告里既说「终审全灭」又说「通过率在基线内」，读的人只会
+            # 觉得这份告警在自相矛盾。基线本身只有 4%，0% 算不上断崖——但
+            # 也不能拿 OK 盖章，降成 INFO 把数字留着即可。
+            out.append(("INFO", "终审通过率与历史持平",
+                        "今天 %.0f%%（%d/%d），前 %d 天中位数 %.0f%%——"
+                        "基线本来就低，不等于正常" %
+                        (r * 100, today_agg["pass"], today_agg["finalists"],
+                         len(base), base_med * 100)))
         else:
             out.append(("OK", "终审通过率在基线内",
                         "今天 %.0f%%（%d/%d），前 %d 天中位数 %.0f%%" %
