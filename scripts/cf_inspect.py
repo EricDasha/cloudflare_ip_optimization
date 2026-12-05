@@ -23,6 +23,11 @@
   6. sources 全部处于退避期                    -> WARN 无可用供给源
   7. domainFallback 非空                       -> INFO 正在靠兜底撑（不算故障）
   8. proxyAuto.error 非空                       -> 只作 INFO 附注，不单独告警
+  9. 7 天滚动基线（scripts/cf_risk.py）
+     - 终审通过率跌破历史中位数的 50%，或稳健 z < -3.5 -> WARN 通过率断崖
+     - 连续 2 次官方段全测全灭                        -> CRITICAL 官方段全灭
+     - 源成功率跌破 40% 而历史 >= 80%                 -> WARN 供给塌方
+     - 池内 IP 数跌破历史中位数一半                   -> WARN 池缩水
 
   第 8 条是刻意的：proxyAuto.error 是**粘滞字段**，换池成功后不一定被清
   （线上实测：池子在 09:28 重建成功、转发正常，而 error 仍留着 08:52 的
@@ -47,6 +52,7 @@
 
 import argparse
 import calendar
+from datetime import datetime
 import json
 import os
 import re
@@ -104,6 +110,8 @@ TELEGRAM_PROXY = os.environ.get("CF_TG_PROXY", "http://127.0.0.1:39281")
 # 判定阈值
 DIAL_MS_WARN = int(os.environ.get("CF_DIAL_MS_WARN", "3000"))
 HTTP_TIMEOUT = float(os.environ.get("CF_HTTP_TIMEOUT", "20"))
+# /api/status 带完整池快照也不会超过此值；超限说明对端异常。
+MAX_HTTP_JSON_BYTES = 1 << 20
 MAX_FORWARD_AGE_SEC = int(os.environ.get("CF_MAX_FORWARD_AGE_SEC", "1800"))
 
 # CF 官方 IPv4 段（与 web/cfranges.go 的 cloudflareIPv4CIDRs 保持一致）。
@@ -138,7 +146,15 @@ def in_cf_segment(ip):
 def http_json(url, timeout=HTTP_TIMEOUT):
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        # urlopen 遇到 4xx/5xx 会直接抛 HTTPError；这里再显式校验，
+        # 防止 200 伪装的错误页（可解析为 JSON）被当成正常状态。
+        if resp.status != 200:
+            raise ValueError("unexpected HTTP status %s for %s" % (resp.status, url))
+        raw = resp.read(MAX_HTTP_JSON_BYTES + 1)
+        if len(raw) > MAX_HTTP_JSON_BYTES:
+            raise ValueError("response too large for %s (> %d bytes)"
+                             % (url, MAX_HTTP_JSON_BYTES))
+        return json.loads(raw.decode("utf-8"))
 
 
 # ---- 判定 ---------------------------------------------------------------
@@ -185,8 +201,17 @@ def check_pool(verdicts, status):
     domains = pa.get("domains") or []
 
     if not ips:
-        verdicts.append(Verdict("CRITICAL", "生效池没有 IP",
-                                "proxyAuto.ips 为空，域名 %d 个" % len(domains)))
+        # 2026-11-28 修正：ips 为空但域名单还在时，cfnat 仍会转发到域名，
+        # 实际还能上网（线上实测 27 个域名顶着，浏览正常）。原先把这种
+        # 「降级运行」判成 CRITICAL，等于每轮都在喊「全挂了」，喊多了就没人
+        # 看——这正是主席说「这特么谁能看懂」的一部分。真·全挂由
+        # check_cfnat / 成员可达性那几条负责报。
+        if domains:
+            verdicts.append(Verdict("WARN", "生效池只剩域名兜底",
+                                    "IP 池已空，靠 %d 个域名顶着" % len(domains)))
+        else:
+            verdicts.append(Verdict("CRITICAL", "生效池没有 IP",
+                                    "IP 池与域名兜底都空了"))
     else:
         # 2026-11-05 起 CF 官方段从「准入闸」降级为「标签」：反代 IP 可用但
         # 不属官方段是常态，线上实测 45 个在位成员里 30 个属于此类，转发与
@@ -278,11 +303,12 @@ def check_forward(verdicts, status):
     age = None
     if at:
         try:
-            # forward.at 是 UTC（尾部带 Z），必须按 UTC 解析——用本地时间
-            # 会凭空差一个时区，把「刚刚的转发」误判成「几小时前的陈旧记录」。
-            ts = calendar.timegm(time.strptime(
-                at.replace("Z", "").split(".")[0], "%Y-%m-%dT%H:%M:%S"))
-            age = time.time() - ts
+            # forward.at 是 RFC3339，带容器时区偏移（compose 设 TZ=Asia/Shanghai，
+            # 形如 ...+08:00），不是 UTC 带 Z。旧写法 strptime 固定格式在
+            # +08:00 上必失败，age 恒为 None，stale 检查悄悄跳过。
+            # fromisoformat 同时接受 Z 与 +08:00 两种后缀。
+            ts = datetime.fromisoformat(at.replace("Z", "+00:00"))
+            age = time.time() - ts.timestamp()
         except Exception:
             age = None
     if age is not None and age > MAX_FORWARD_AGE_SEC:
@@ -359,7 +385,7 @@ def check_cfnat(verdicts, status):
                                 "pid=%s startedAt=%s" % (cn.get("pid"), cn.get("startedAt"))))
 
 
-def inspect():
+def inspect(record_samples=True):
     verdicts = []
     health = check_health(verdicts)
     if health is None:
@@ -378,6 +404,16 @@ def inspect():
     check_sources(verdicts, status)
     check_cfnat(verdicts, status)
     check_cf_segment(verdicts, ips or [])
+
+    # 9. 7 天滚动风控（scripts/cf_risk.py）。它自己落盘、自己算基线；
+    #    这里只负责把结论并进报告。单独 try：模型挂了不能拖垮巡检本身。
+    try:
+        import cf_risk
+        for level, title, detail in cf_risk.check(status, record_sample=record_samples):
+            verdicts.append(Verdict(level, title, detail))
+    except Exception as e:
+        verdicts.append(Verdict("INFO", "风控模型不可用",
+                                "%s %s" % (type(e).__name__, e)))
     return verdicts, status
 
 
@@ -491,31 +527,157 @@ def enqueue(text):
 
 
 
+# ---- 把判定翻译成人话 ----------------------------------------------------
+#
+# 2026-11-28 主席原话：「这特么谁能看懂」。旧报告是一串
+#   ! [CRITICAL] 生效池没有 IP — proxyAuto.ips 为空，域名 27 个
+# 读完之后既不知道该不该管，也不知道该做什么。真正要回答的只有三件事：
+#   出了什么事 / 现在还能不能上网 / 我要不要动手。
+#
+# 技术原文一个字都不删，只是压到最下面「技术细节」里，排查时照抄即可。
+# 表里每项是 (什么事, 影响, 怎么办)，用标题前缀匹配——动态标题（带数字的）
+# 也能命中，最长前缀优先。
+
+HINTS = [
+    ("健康端点不可达",
+     ("巡检连不上本机的管理接口，程序可能已经挂了", "大概率上不去",
+      "上 NAS 看 docker ps -a | grep cloudflare-tools，再看 logs 末尾")),
+    ("健康端点返回 ok=false",
+     ("程序还在跑，但自检没通过", "可能上不去", "看 /api/status 里的 error 字段")),
+    ("生效池没有 IP",
+     ("IP 池和域名兜底都空了", "上不去", "等自动换池；两小时不恢复就手动点一次优选")),
+    ("生效池只剩域名兜底",
+     ("IP 池空了，只有域名在顶着", "能上，但速度打折",
+      "先不用管，程序每 5 分钟会自己重试建池")),
+    ("池内 CF 段少于 2 个",
+     ("池子全挤在一个网段，那段一挂就全灭", "现在没事，出事就是全断", "")),
+    ("正在靠域名兜底撑",
+     ("IP 池没了，现在靠域名转发", "能上，速度打折", "")),
+    ("个在位成员连续探活失败",
+     ("池里有 IP 连续探活失败（已经死了）", "流量落到剩下的上，可能变慢", "")),
+    ("没有转发记录",
+     ("cfnat 还没收到过任何连接", "要么没人用，要么刚重启", "")),
+    ("转发记录陈旧",
+     ("上一次转发已经过去很久", "要么现在没人用，要么链路断了", "")),
+    ("拨号延迟过高",
+     ("cfnat 建立连接明显变慢", "上网会卡", "等自动换池；持续变慢就手动点优选")),
+    ("没有源健康数据",
+     ("拿不到新 IP 的供给情况", "池子只会缩不会长", "看 /api/status 的 sources 字段")),
+    ("所有供给源都在退避期",
+     ("所有订阅源都在退避，暂时拿不到新 IP", "池子只会缩不会长",
+      "等退避结束；一直这样说明订阅源废了")),
+    ("在位成员全部不可达",
+     ("抽查的池内成员全部连不上", "现在上不去", "等自动换池，同时确认是不是运营商掐段")),
+    ("部分在位成员不可达",
+     ("抽查有几个成员连不上", "能上，可能变慢", "")),
+    ("cfnat 未运行",
+     ("转发进程没在跑，1234 端口没人在听", "上不去",
+      "在 NAS 执行 docker compose up -d，或看 cf.log")),
+    ("/api/status 读取失败",
+     ("管理系统接口读不到", "可能上不去", "看 docker logs --tail 100")),
+    ("官方 IP 段整体不可达",
+     ("运营商把 CF 官方段整段掐了", "换池也没用，只能靠池里现有的非官方段地址",
+      "等恢复；要长期可用得备一条非 CF 线路")),
+    ("官方段仍被封锁",
+     ("运营商还在封 CF 官方段", "官方段的新 IP 补不进来", "")),
+    ("官方段可达却没进终审",
+     ("官方段能过握手，但最后一步没进池", "池子补不进官方段 IP", "")),
+    ("官方段可握手但终审全灭",
+     ("CF 官方段能握手，但连续两轮一个都没通过——疑似运营商做应用层干扰",
+      "新 IP 补不进来，池子会越用越差",
+      "先等自动重试；连续两小时不恢复就手动点一次优选")),
+    ("终审通过率断崖",
+     ("今天验活通过率明显低于平时", "池子会缩小", "")),
+    ("供给源大面积失败",
+     ("订阅源大面积抓不到 IP", "池子补不进新血", "查订阅源是不是挂了")),
+    ("生效池明显缩水",
+     ("在位 IP 比平时少了一半以上", "抗风险变弱，容易卡", "手动点一次优选")),
+    ("风控模型不可用",
+     ("风控基线算不出来（不影响转发）", "判定会少几条参考", "")),
+]
+
+# 这些标题命中，说明「现在就上不去」；其余 CRITICAL 只算「随时可能断」。
+_DOWN_PREFIXES = (
+    "健康端点不可达", "健康端点返回 ok=false", "cfnat 未运行",
+    "/api/status 读取失败", "在位成员全部不可达", "生效池没有 IP",
+)
+
+TG_TEXT_LIMIT = 4000        # Telegram 单条上限 4096，留点余量
+
+
+def _hint(title):
+    """标题 -> (什么事, 影响, 怎么办)。最长前缀优先，匹配不到返回空串。"""
+    best = None
+    for prefix, hint in HINTS:
+        if title.startswith(prefix):
+            if best is None or len(prefix) > len(best[0]):
+                best = (prefix, hint)
+    return best[1] if best else ("", "", "")
+
+
+def _usage_state(verdicts):
+    """一句话回答「现在还能不能上网」。"""
+    for v in verdicts:
+        if v.level == "CRITICAL" and v.title.startswith(_DOWN_PREFIXES):
+            return "现在上不去"
+    if any(v.level == "CRITICAL" for v in verdicts):
+        return "能上，但随时可能断"
+    if any(v.level == "WARN" for v in verdicts):
+        return "能上，但状态不好"
+    return "正常"
+
+
+def _clip(text):
+    if len(text) <= TG_TEXT_LIMIT:
+        return text
+    cut = text[:TG_TEXT_LIMIT].rsplit("\n", 1)[0]
+    return cut + "\n…（超长，技术细节已截断）"
+
+
 def format_report(verdicts):
     bad = [v for v in verdicts if v.level in ("WARN", "CRITICAL")]
     lines = ["cloudflare-tools 巡检 · %s" %
-             time.strftime("%Y-%m-%d %H:%M:%S")]
-    if not bad:
-        lines.append("结论：正常")
-        for v in verdicts:
-            if v.level in ("OK", "INFO"):
-                lines.append("  · " + v.as_text())
-        return "\n".join(lines)
+             time.strftime("%Y-%m-%d %H:%M:%S"),
+             "结论：%s" % _usage_state(verdicts)]
 
-    crit = [v for v in bad if v.level == "CRITICAL"]
-    warn = [v for v in bad if v.level == "WARN"]
-    head = "结论：异常"
-    if crit:
-        head += "（CRITICAL %d / WARN %d）" % (len(crit), len(warn))
-    elif warn:
-        head += "（WARN %d）" % len(warn)
-    lines.append(head)
-    for v in crit + warn:
-        lines.append("  ! " + v.as_text())
+    if not bad:
+        # 正常的时候也要能一眼看出「池子几个人在岗」，否则 --always 发的
+        # 日报只剩一句「正常」，等于没说。
+        pool = [v for v in verdicts if v.title == "生效池在位"]
+        if pool:
+            lines.append("池子：%s" % pool[0].detail)
+
+    if bad:
+        crit = [v for v in bad if v.level == "CRITICAL"]
+        warn = [v for v in bad if v.level == "WARN"]
+        lines.append("")
+        lines.append("出了什么事：")
+        todos = []
+        shown = 0
+        for v in crit + warn:
+            what, _effect, todo = _hint(v.title)
+            if not what:
+                what = v.title
+            if shown >= 6:
+                continue
+            shown += 1
+            lines.append("%d. %s" % (shown, what))
+            if todo and todo not in todos:
+                todos.append(todo)
+        rest = len(crit) + len(warn) - shown
+        if rest > 0:
+            lines.append("…另有 %d 条，见下面的技术细节" % rest)
+        if todos:
+            lines.append("")
+            lines.append("建议动作：")
+            for t in todos[:4]:
+                lines.append("· " + t)
+
+    lines.append("")
+    lines.append("技术细节（排查用）：")
     for v in verdicts:
-        if v.level == "INFO":
-            lines.append("  · " + v.as_text())
-    return "\n".join(lines)
+        lines.append("  " + v.as_text())
+    return _clip("\n".join(lines))
 
 
 def main():
@@ -525,7 +687,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        verdicts, _ = inspect()
+        verdicts, _ = inspect(record_samples=not args.dry_run)
     except Exception as e:
         print("巡检脚本自身故障：%s %s" % (type(e).__name__, e), file=sys.stderr)
         return 2
